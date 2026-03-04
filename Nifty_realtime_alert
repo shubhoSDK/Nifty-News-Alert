@@ -1,0 +1,888 @@
+import time
+import hashlib
+import json
+import os
+import threading
+from datetime import datetime
+
+import feedparser
+
+# ── Notification engine — Windows 10 optimized ───────
+# Windows 10 locks toasts to bottom-right corner.
+# Strategy:
+#   - win10toast  → native Windows 10 toast (bottom-right)
+#   - tkinter popup → custom TOP-RIGHT window for URGENT alerts
+#
+# Install: pip install win10toast feedparser requests
+#          (tkinter is built into Python — no install needed)
+
+try:
+    from win10toast import ToastNotifier
+    _toaster = ToastNotifier()
+    NOTIF_ENGINE = "win10toast"
+except ImportError:
+    try:
+        from winotify import Notification, audio
+        NOTIF_ENGINE = "winotify"
+    except ImportError:
+        NOTIF_ENGINE = "print"
+
+import tkinter as tk
+
+# ─────────────────────────────────────────────────────
+#  CONFIGURATION
+# ─────────────────────────────────────────────────────
+
+CHECK_INTERVAL = 45        # seconds — fast enough to catch breaking news
+SEEN_FILE      = "seen_nifty_news.json"
+
+# ─────────────────────────────────────────────────────
+#  TELEGRAM CONFIG  ← fill these in
+# ─────────────────────────────────────────────────────
+# Get BOT_TOKEN : message @BotFather → /newbot
+# Get CHAT_ID   : message your bot → visit
+#   https://api.telegram.org/bot<TOKEN>/getUpdates
+#   look for "chat":{"id": XXXXXXX}
+#
+# You can also add a GROUP chat_id to alert a group/channel
+# Leave TELEGRAM_BOT_TOKEN = "" to disable Telegram
+
+TELEGRAM_BOT_TOKEN = ""          # e.g. "7123456789:AAHxxxxxx"
+TELEGRAM_CHAT_IDS  = []          # e.g. ["123456789", "-1001234567890"]
+
+# Telegram message format preferences
+TG_URGENT_ONLY     = False       # True = only 🔊 sound categories go to Telegram
+                                 # False = ALL matched news goes to Telegram
+
+# ─────────────────────────────────────────────────────
+#  NEWS SOURCES — India focused
+# ─────────────────────────────────────────────────────
+
+SOURCES = [
+    # ── Tier 1: Real-time market feeds ──────────────
+    {
+        "name":     "ET Markets",
+        "url":      "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+        "priority": 1
+    },
+    {
+        "name":     "Moneycontrol Latest",
+        "url":      "https://www.moneycontrol.com/rss/latestnews.xml",
+        "priority": 1
+    },
+    {
+        "name":     "Moneycontrol Markets",
+        "url":      "https://www.moneycontrol.com/rss/marketreports.xml",
+        "priority": 1
+    },
+    {
+        "name":     "LiveMint Markets",
+        "url":      "https://www.livemint.com/rss/markets",
+        "priority": 1
+    },
+    {
+        "name":     "Business Standard Markets",
+        "url":      "https://www.business-standard.com/rss/markets-106.rss",
+        "priority": 1
+    },
+    {
+        "name":     "CNBC TV18",
+        "url":      "https://www.cnbctv18.com/commonfeeds/v1/ind/rss/market.xml",
+        "priority": 1
+    },
+
+    # ── Tier 2: Economy & Policy ─────────────────────
+    {
+        "name":     "ET Economy",
+        "url":      "https://economictimes.indiatimes.com/economy/rssfeeds/1373380680.cms",
+        "priority": 2
+    },
+    {
+        "name":     "Business Standard Economy",
+        "url":      "https://www.business-standard.com/rss/economy-policy-102.rss",
+        "priority": 2
+    },
+    {
+        "name":     "Financial Express Markets",
+        "url":      "https://www.financialexpress.com/market/feed/",
+        "priority": 2
+    },
+
+    # ── Tier 3: Global triggers ───────────────────────
+    {
+        "name":     "Reuters Business",
+        "url":      "https://feeds.reuters.com/reuters/businessNews",
+        "priority": 3
+    },
+    {
+        "name":     "CNBC World Markets",
+        "url":      "https://www.cnbc.com/id/100003114/device/rss/rss.html",
+        "priority": 3
+    },
+
+    # ── Tier 1: Geopolitical — Middle East / Iran / Israel ──
+    {
+        "name":     "Reuters World News",
+        "url":      "https://feeds.reuters.com/Reuters/worldNews",
+        "priority": 1
+    },
+    {
+        "name":     "Al Jazeera Middle East",
+        "url":      "https://www.aljazeera.com/xml/rss/all.xml",
+        "priority": 1
+    },
+    {
+        "name":     "BBC World News",
+        "url":      "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "priority": 1
+    },
+]
+
+# ─────────────────────────────────────────────────────
+#  ALERT CATEGORIES  — everything that moves Nifty
+# ─────────────────────────────────────────────────────
+
+CATEGORIES = {
+
+    # 🔴 CIRCUIT LEVEL — most severe, instant popup with sound
+    "🔴 CIRCUIT": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "🛑 STOP ALL TRADING — EXCHANGE HALTED",
+        "keywords": [
+            "circuit breaker", "market halt", "trading halt",
+            "lower circuit", "upper circuit", "sebi halt",
+            "exchange closed", "nse suspended", "bse suspended"
+        ]
+    },
+
+    # 🚨 MACRO SHOCK — war, disasters, global crisis
+    "🚨 MACRO SHOCK": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "⚠️ EXTREME VOLATILITY — REVIEW ALL POSITIONS",
+        "keywords": [
+            "war", "airstrike", "nuclear", "attack on india",
+            "india pakistan", "china border", "lac standoff",
+            "terrorist attack", "parliament attack",
+            "earthquake india", "tsunami warning india",
+            "pm resign", "president resign", "government collapse",
+            "emergency declared", "article 370",
+        ]
+    },
+
+    # 🔥 MIDDLE EAST / IRAN / ISRAEL — direct crude & market shock
+    "🔥 MIDDLE EAST WAR": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "⚠️ CRUDE SPIKE + FII OUTFLOW + RUPEE FALL RISK",
+        "keywords": [
+            # Iran
+            "iran", "iranian", "tehran", "irgc",
+            "iran nuclear", "iran sanctions", "iran oil",
+            "iran attack", "iran missile", "iran drone",
+            "iran strait", "strait of hormuz",
+            # Israel
+            "israel", "israeli", "idf", "tel aviv",
+            "israel attack", "israel strike", "gaza",
+            "west bank", "hezbollah", "hamas",
+            "israel iran", "iran israel",
+            # Middle East broad
+            "middle east", "red sea attack", "houthi",
+            "saudi arabia attack", "aramco", "yemen",
+            "lebanon", "syria strike", "iraq militia",
+            "beirut", "oil facility attack",
+            "persian gulf", "tanker attack",
+            # US involvement
+            "us strike iran", "us attack iran",
+            "us iran war", "pentagon iran",
+            "aircraft carrier gulf"
+        ]
+    },
+
+    # 📉 NIFTY DIRECT — gift nifty, sgx, index moves
+    "📉 NIFTY MOVE": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "📊 CHECK GIFT NIFTY — GAP OPEN LIKELY",
+        "keywords": [
+            "gift nifty", "sgx nifty", "nifty futures",
+            "nifty 50", "nifty bank", "sensex",
+            "nifty down", "nifty up", "nifty crashes",
+            "nifty rallies", "nifty hits", "nifty opens",
+            "bank nifty", "fin nifty", "midcap nifty",
+            "nifty gap", "circuit limit nifty"
+        ]
+    },
+
+    # 🏦 RBI & MONETARY POLICY
+    "🏦 RBI POLICY": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "💹 RATE SENSITIVE — BANK NIFTY WILL MOVE FIRST",
+        "keywords": [
+            "rbi rate", "repo rate", "reverse repo",
+            "rbi policy", "mpc meeting", "monetary policy",
+            "rbi governor", "shaktikanta das", "sanjay malhotra",
+            "crr cut", "crr hike", "slr change",
+            "rbi intervention", "rbi circular",
+            "liquidity injection", "open market operation",
+            "rbi pause", "rbi hike", "rbi cut"
+        ]
+    },
+
+    # 💰 BUDGET & FISCAL POLICY
+    "💰 BUDGET/FISCAL": {
+        "sound":    True,
+        "duration": "long",
+        "impact":   "📈 SECTOR ROTATION LIKELY — WATCH F&O",
+        "keywords": [
+            "union budget", "interim budget", "budget 2025", "budget 2026",
+            "fiscal deficit", "finance minister",
+            "nirmala sitharaman", "tax cut", "tax hike",
+            "stcg", "ltcg", "securities transaction tax", "stt",
+            "customs duty", "import duty", "gst rate",
+            "disinvestment", "divest", "psb recap",
+            "capex plan", "infrastructure spend"
+        ]
+    },
+
+    # 📊 INFLATION & MACRO DATA
+    "📊 MACRO DATA": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "📌 DATA RELEASE — VOLATILITY IN 15 MIN",
+        "keywords": [
+            "cpi inflation", "wpi inflation", "iip data",
+            "gdp growth", "gdp data", "pmi india",
+            "manufacturing pmi", "services pmi",
+            "trade deficit", "current account",
+            "forex reserves", "india forex",
+            "fdi inflow", "india exports", "india imports"
+        ]
+    },
+
+    # 🌍 FII/DII FLOWS — biggest intraday driver
+    "🌍 FII/DII FLOWS": {
+        "sound":    True,
+        "duration": "short",
+        "impact":   "💰 FOLLOW THE MONEY — DIRECTION SETS TREND",
+        "keywords": [
+            "fii buying", "fii selling", "fii data",
+            "dii buying", "dii data", "foreign inflow",
+            "foreign outflow", "institutional buying",
+            "institutional selling", "fpi buying", "fpi selling",
+            "bulk deal", "block deal", "insider buying"
+        ]
+    },
+
+    # 🏛️ SEBI & REGULATORY
+    "🏛️ SEBI": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "📋 REGULATORY CHANGE — CHECK F&O RULES",
+        "keywords": [
+            "sebi order", "sebi ban", "sebi circular",
+            "sebi fines", "sebi probe", "sebi investigation",
+            "insider trading", "market manipulation",
+            "sebi f&o", "sebi derivatives", "sebi new rule",
+            "nse penalty", "bse penalty", "exchange circular",
+            "margin rule", "position limit"
+        ]
+    },
+
+    # 🛢️ CRUDE & COMMODITIES — major Nifty mover
+    "🛢️ CRUDE/COMMODITIES": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "⛽ CRUDE UP = INFLATION RISK + RUPEE PRESSURE",
+        "keywords": [
+            "crude oil", "brent crude", "wti crude",
+            "opec", "opec+", "oil price", "petrol price",
+            "diesel price", "lpg price",
+            "gold price", "silver price",
+            "commodity prices", "metal prices",
+            "steel price", "aluminium price", "copper price"
+        ]
+    },
+
+    # 💵 RUPEE & FOREX
+    "💵 RUPEE/FOREX": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "💱 RUPEE WEAK = FII SELLING PRESSURE ON NIFTY",
+        "keywords": [
+            "rupee falls", "rupee rises", "usd inr",
+            "dollar rupee", "rupee hits", "rupee low",
+            "rupee high", "rbi forex", "rbi dollar",
+            "fed rate", "fed decision", "us interest rate",
+            "jerome powell", "dollar index", "dxy"
+        ]
+    },
+
+    # 📈 EARNINGS — Nifty heavyweights
+    "📈 EARNINGS": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "📊 HEAVYWEIGHT RESULT — INDEX IMPACT LIKELY",
+        "keywords": [
+            # Index heavyweights
+            "reliance results", "reliance earnings", "reliance profit",
+            "tcs results", "tcs earnings", "tcs profit",
+            "infosys results", "infosys earnings",
+            "hdfc bank results", "hdfc bank earnings",
+            "icici bank results", "icici bank earnings",
+            "sbi results", "sbi earnings",
+            "bharti airtel results", "airtel results",
+            "itc results", "itc earnings",
+            "kotak bank results", "axis bank results",
+            "l&t results", "larsen results",
+            "hul results", "hindustan unilever",
+            "bajaj finance results", "bajaj finserv",
+            "wipro results", "hcl tech results",
+            "adani results", "adani port", "adani green",
+            "maruti results", "tatamotors results",
+            "titan results", "asian paints results",
+            # Generic quarterly
+            "q1 results", "q2 results", "q3 results", "q4 results",
+            "quarterly results", "net profit", "quarterly earnings",
+            "revenue growth", "ebitda"
+        ]
+    },
+
+    # 🌐 GLOBAL TRIGGERS — US/China that move India
+    "🌐 GLOBAL TRIGGER": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "🌏 GLOBAL CUE — WATCH GIFT NIFTY REACTION",
+        "keywords": [
+            "us recession", "us gdp", "us inflation",
+            "us jobs", "nonfarm payroll", "us unemployment",
+            "federal reserve", "fomc meeting", "rate decision",
+            "us debt ceiling", "us shutdown",
+            "china economy", "china slowdown", "china stimulus",
+            "china tariff", "us tariff", "trade war",
+            "global sell-off", "asian markets fall",
+            "japan boj", "europe ecb",
+            "msci rebalance", "msci india"
+        ]
+    },
+
+    # 🗳️ POLITICS — election & policy
+    "🗳️ POLITICS/POLICY": {
+        "sound":    False,
+        "duration": "short",
+        "impact":   "🏛️ POLICY SHIFT — WATCH PSU + INFRA STOCKS",
+        "keywords": [
+            "election result", "exit poll", "state election",
+            "modi", "cabinet reshuffle", "minister resign",
+            "coalition", "no confidence", "parliament session",
+            "lok sabha", "rajya sabha",
+            "policy reform", "privatisation", "nationalise",
+            "psu bank merge", "banking reform"
+        ]
+    },
+}
+
+# ─────────────────────────────────────────────────────
+#  SEEN NEWS TRACKER
+# ─────────────────────────────────────────────────────
+
+def load_seen():
+    if os.path.exists(SEEN_FILE):
+        with open(SEEN_FILE, 'r') as f:
+            return set(json.load(f))
+    return set()
+
+def save_seen(seen: set):
+    with open(SEEN_FILE, 'w') as f:
+        json.dump(list(seen)[-3000:], f)
+
+def story_id(title: str) -> str:
+    return hashlib.md5(title.lower().strip().encode()).hexdigest()
+
+# ─────────────────────────────────────────────────────
+#  CLASSIFIER
+# ─────────────────────────────────────────────────────
+
+def classify(title: str, summary: str = ""):
+    """
+    Returns (category_name, category_config) or (None, None).
+    Checks in priority order — first match wins.
+    """
+    text = (title + " " + summary).lower()
+    for cat_name, cat in CATEGORIES.items():
+        for kw in cat['keywords']:
+            if kw.lower() in text:
+                return cat_name, cat
+    return None, None
+
+# ─────────────────────────────────────────────────────
+#  WINDOWS NOTIFICATION
+# ─────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────
+#  CUSTOM TOP-RIGHT POPUP  (tkinter — works on Windows 10)
+# ─────────────────────────────────────────────────────
+
+# Colour scheme per severity
+POPUP_COLORS = {
+    "urgent": {"bg": "#1a0000", "border": "#ff2200", "title_fg": "#ff4444", "body_fg": "#ffcccc", "impact_fg": "#ffaa00"},
+    "normal": {"bg": "#001a00", "border": "#00aa44", "title_fg": "#00ff88", "body_fg": "#ccffdd", "impact_fg": "#ffdd44"},
+}
+
+def show_top_right_popup(notif_title, headline, body_text, impact, source, urgent=False):
+    """Spawn a custom tkinter window pinned to top-right corner."""
+
+    def _run():
+        colors = POPUP_COLORS["urgent"] if urgent else POPUP_COLORS["normal"]
+        duration_ms = 9000 if urgent else 6000   # ms before auto-close
+
+        root = tk.Tk()
+        root.overrideredirect(True)          # no title bar
+        root.attributes("-topmost", True)    # always on top
+        root.attributes("-alpha", 0.96)
+        root.configure(bg=colors["border"])
+
+        # ── Layout ───────────────────────────────────
+        frame = tk.Frame(root, bg=colors["bg"], padx=12, pady=10)
+        frame.pack(padx=2, pady=2)
+
+        # Row 1: category title + time
+        tk.Label(
+            frame, text=notif_title,
+            bg=colors["bg"], fg=colors["title_fg"],
+            font=("Segoe UI", 10, "bold"), anchor="w", wraplength=340
+        ).pack(fill="x")
+
+        tk.Frame(frame, bg=colors["border"], height=1).pack(fill="x", pady=4)
+
+        # Row 2: headline (big)
+        tk.Label(
+            frame, text=headline,
+            bg=colors["bg"], fg=colors["body_fg"],
+            font=("Segoe UI", 9), anchor="w",
+            wraplength=340, justify="left"
+        ).pack(fill="x")
+
+        # Row 3: summary body (if different from headline)
+        if body_text and body_text.lower().strip() != headline.lower().strip():
+            tk.Label(
+                frame, text=body_text[:160],
+                bg=colors["bg"], fg="#aaaaaa",
+                font=("Segoe UI", 8), anchor="w",
+                wraplength=340, justify="left"
+            ).pack(fill="x", pady=(4, 0))
+
+        # Row 4: impact line
+        if impact:
+            tk.Frame(frame, bg=colors["border"], height=1).pack(fill="x", pady=5)
+            tk.Label(
+                frame, text=impact,
+                bg=colors["bg"], fg=colors["impact_fg"],
+                font=("Segoe UI", 8, "bold"), anchor="w", wraplength=340
+            ).pack(fill="x")
+
+        # Row 5: source
+        tk.Label(
+            frame, text=f"— {source}",
+            bg=colors["bg"], fg="#666666",
+            font=("Segoe UI", 7), anchor="e"
+        ).pack(fill="x", pady=(4, 0))
+
+        # ── Position: top-right corner ────────────────
+        root.update_idletasks()
+        w = root.winfo_width()
+        h = root.winfo_height()
+        sw = root.winfo_screenwidth()
+        margin = 12
+        x = sw - w - margin
+        y = margin
+        root.geometry(f"+{x}+{y}")
+
+        # ── Click to dismiss ──────────────────────────
+        def dismiss(e=None): root.destroy()
+        root.bind("<Button-1>", dismiss)
+        frame.bind("<Button-1>", dismiss)
+
+        # Auto-close after duration
+        root.after(duration_ms, root.destroy)
+        root.mainloop()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+
+
+# ─────────────────────────────────────────────────────
+#  TELEGRAM SENDER
+# ─────────────────────────────────────────────────────
+
+import requests as _requests
+
+def send_telegram(title: str, body: str, category: str,
+                  cat_config: dict, source: str):
+    """Send a formatted Telegram message to all configured chat IDs."""
+
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_IDS:
+        return   # Telegram not configured
+
+    if TG_URGENT_ONLY and not cat_config.get('sound'):
+        return   # skip non-urgent if filter is on
+
+    urgent = cat_config.get('sound', False)
+    impact = cat_config.get('impact', '')
+    ts     = datetime.now().strftime("%d %b %Y  %H:%M:%S")
+
+    # ── Build Telegram message (Markdown) ────────────
+    # Telegram supports: *bold*, _italic_, `code`, [link](url)
+
+    # Header line — category emoji + name
+    header = f"*{category}*"
+
+    # Urgency banner
+    if urgent:
+        banner = "🔴 *URGENT — ACTION MAY BE REQUIRED*"
+    else:
+        banner = "🟡 *Market Alert*"
+
+    # Headline
+    headline_line = f"📰 *{_escape_md(title)}*"
+
+    # Body/summary
+    body_clean = body.strip()
+    if body_clean and body_clean.lower() != title.lower():
+        body_line = f"_{_escape_md(body_clean[:300])}_"
+    else:
+        body_line = ""
+
+    # Impact
+    impact_line = f"⚡ {_escape_md(impact)}" if impact else ""
+
+    # Source + time
+    footer = f"📡 {_escape_md(source)}   🕐 {ts}"
+
+    # Assemble
+    parts = [banner, header, "", headline_line]
+    if body_line:
+        parts.append(body_line)
+    if impact_line:
+        parts += ["", impact_line]
+    parts += ["", "─" * 30, footer]
+
+    message = "\n".join(parts)
+
+    # ── Send to each chat ID ──────────────────────────
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    for chat_id in TELEGRAM_CHAT_IDS:
+        try:
+            resp = _requests.post(url, json={
+                "chat_id":    chat_id,
+                "text":       message,
+                "parse_mode": "Markdown",
+                "disable_web_page_preview": True
+            }, timeout=8)
+            if resp.status_code == 200:
+                print(f"  [TG ✓] Sent to {chat_id}")
+            else:
+                print(f"  [TG ✗] {chat_id}: {resp.text[:80]}")
+        except Exception as e:
+            print(f"  [TG ERROR] {chat_id}: {e}")
+
+
+def _escape_md(text: str) -> str:
+    """Escape Markdown special chars for Telegram."""
+    for ch in ['_', '*', '[', ']', '`']:
+        text = text.replace(ch, '\\' + ch)
+    return text
+
+
+def test_telegram():
+    """Send a test message to verify Telegram is working."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_IDS:
+        print("\n❌ Telegram not configured.")
+        print("   Open nifty_news_alert.py and fill in:")
+        print("   TELEGRAM_BOT_TOKEN = \"your_token_here\"")
+        print("   TELEGRAM_CHAT_IDS  = [\"your_chat_id_here\"]")
+        print("\nHow to get them:")
+        print("   1. Message @BotFather on Telegram → /newbot → copy token")
+        print("   2. Message your new bot anything")
+        print("   3. Open: https://api.telegram.org/bot<TOKEN>/getUpdates")
+        print("   4. Copy the number next to \"id\" inside \"chat\"")
+        return
+
+    print(f"\nSending test to {len(TELEGRAM_CHAT_IDS)} chat(s)...")
+    cat_config = CATEGORIES.get("🔥 MIDDLE EAST WAR",
+                                {"sound": True, "duration": "long",
+                                 "impact": "⚠️ CRUDE SPIKE + FII OUTFLOW + RUPEE FALL RISK"})
+    send_telegram(
+        title      = "🧪 TEST — Iran launches strike, Brent crude +$8",
+        body       = "This is a test alert from your Nifty News Alert system. If you see this, Telegram is connected correctly.",
+        category   = "🔥 MIDDLE EAST WAR",
+        cat_config = cat_config,
+        source     = "TEST MODE"
+    )
+
+
+# ─────────────────────────────────────────────────────
+#  MAIN SEND ALERT
+# ─────────────────────────────────────────────────────
+
+def send_alert(title: str, body: str, category: str, cat_config: dict, source: str):
+    body   = body.strip()
+    body   = body[:200] + "..." if len(body) > 200 else body
+    impact = cat_config.get('impact', '')
+    urgent = cat_config.get('sound', False)
+    ts     = datetime.now().strftime("%H:%M:%S")
+
+    # ── Console log ──────────────────────────────────
+    print(f"\n{'='*60}")
+    print(f"  [{ts}]  {category}")
+    print(f"  SOURCE : {source}")
+    print(f"  NEWS   : {title[:80]}")
+    if impact:
+        print(f"  IMPACT : {impact}")
+    print(f"{'='*60}")
+
+    notif_title = f"{category}   [{ts}]"
+    body_text   = body if body.lower() != title.lower() else ""
+
+    # ── Send to Telegram (phone + desktop app) ────────
+    send_telegram(title, body, category, cat_config, source)
+
+    # ── Always show top-right custom popup ────────────
+    show_top_right_popup(
+        notif_title = notif_title,
+        headline    = title,
+        body_text   = body_text,
+        impact      = impact,
+        source      = source,
+        urgent      = urgent
+    )
+
+    # ── Also fire native Windows toast (bottom-right) ─
+    # Gives you two alerts — can't miss it
+    native_body = title
+    if impact:
+        native_body += f"  |  {impact}"
+    native_body += f"  — {source}"
+
+    if NOTIF_ENGINE == "win10toast":
+        try:
+            threading.Thread(
+                target=_toaster.show_toast,
+                kwargs={
+                    "title":          notif_title,
+                    "msg":            native_body[:256],
+                    "duration":       8 if urgent else 5,
+                    "threaded":       True,
+                },
+                daemon=True
+            ).start()
+        except Exception:
+            pass   # silently skip if toast fails
+
+    elif NOTIF_ENGINE == "winotify":
+        try:
+            toast = Notification(
+                app_id = "Nifty Market Alert",
+                title  = notif_title,
+                msg    = native_body[:256],
+                duration = "long" if urgent else "short",
+            )
+            if urgent:
+                toast.set_audio(audio.Reminder, loop=False)
+            toast.show()
+        except Exception:
+            pass
+
+    else:
+        print(f"\n{'!'*60}")
+        print(f"  {notif_title}")
+        print(f"  {title}")
+        if impact: print(f"  {impact}")
+        print(f"{'!'*60}")
+
+# ─────────────────────────────────────────────────────
+#  FEED CHECKER
+# ─────────────────────────────────────────────────────
+
+def check_feed(source: dict, seen: set) -> list:
+    alerts = []
+    try:
+        feed = feedparser.parse(source['url'])
+        for entry in feed.entries[:30]:
+            title   = entry.get('title',   '').strip()
+            summary = entry.get('summary', '').strip()
+            sid     = story_id(title)
+
+            if sid in seen:
+                continue
+            seen.add(sid)
+
+            category, cat_config = classify(title, summary)
+            if category:
+                alerts.append({
+                    'title':      title,
+                    'summary':    summary,
+                    'category':   category,
+                    'cat_config': cat_config,
+                    'source':     source['name'],
+                    'priority':   source['priority'],
+                })
+
+    except Exception as e:
+        print(f"[FEED ERROR] {source['name']}: {e}")
+
+    return alerts
+
+# ─────────────────────────────────────────────────────
+#  MAIN LOOP
+# ─────────────────────────────────────────────────────
+
+def run():
+    print("\n" + "="*60)
+    print("   NIFTY MARKET NEWS ALERT SYSTEM")
+    print(f"   Engine  : {NOTIF_ENGINE}")
+    print(f"   Sources : {len(SOURCES)} feeds")
+    print(f"   Categories: {len(CATEGORIES)}")
+    print(f"   Polling : every {CHECK_INTERVAL}s")
+    print("="*60)
+    print("\n📌 Windows 10: Custom TOP-RIGHT popup fires for every alert.")
+    print("   🔴 Urgent alerts = RED border, stays 9 seconds")
+    print("   🟢 Normal alerts = GREEN border, stays 6 seconds")
+    print("   Click any popup to dismiss instantly.")
+    print()
+    print("Categories being tracked:")
+    for cat in CATEGORIES:
+        sound  = "🔊" if CATEGORIES[cat]['sound'] else "  "
+        impact = CATEGORIES[cat].get('impact', '')
+        print(f"  {sound}  {cat:<28}  {impact}")
+    print("\nPress Ctrl+C to stop\n")
+
+    seen     = load_seen()
+    first_run = True
+    cycle    = 0
+
+    while True:
+        try:
+            now = datetime.now()
+            all_alerts = []
+
+            for source in SOURCES:
+                alerts = check_feed(source, seen)
+                all_alerts.extend(alerts)
+
+            save_seen(seen)
+
+            if not first_run and all_alerts:
+                # Sort: high priority sources + sound categories first
+                all_alerts.sort(key=lambda x: (
+                    x['priority'],
+                    0 if x['cat_config'].get('sound') else 1
+                ))
+                for alert in all_alerts:
+                    send_alert(
+                        alert['title'],
+                        alert['summary'],
+                        alert['category'],
+                        alert['cat_config'],
+                        alert['source']
+                    )
+                    time.sleep(1.5)   # slight gap between multiple popups
+
+            if first_run:
+                print(f"[{now.strftime('%H:%M:%S')}] ✅ Initial scan complete. Monitoring {len(SOURCES)} feeds...")
+                print(f"   (Skipped existing stories — only NEW headlines will alert)\n")
+                first_run = False
+
+            cycle += 1
+            print(
+                f"[{now.strftime('%H:%M:%S')}] "
+                f"Cycle #{cycle} | "
+                f"Stories tracked: {len(seen)} | "
+                f"New alerts: {len(all_alerts) if not first_run else 0}",
+                end='\r'
+            )
+
+            time.sleep(CHECK_INTERVAL)
+
+        except KeyboardInterrupt:
+            print("\n\nAlert system stopped.")
+            break
+        except Exception as e:
+            print(f"\n[LOOP ERROR] {e}")
+            time.sleep(CHECK_INTERVAL)
+
+# ─────────────────────────────────────────────────────
+#  TEST MODE
+# ─────────────────────────────────────────────────────
+
+def test_alerts():
+    print("Firing test alerts for each category...\n")
+    tests = [
+        ("🔴 CIRCUIT",
+         "NSE activates circuit breaker — trading halted for 45 minutes",
+         "Exchange triggers Level 1 circuit breaker after Nifty falls 10%"),
+
+        ("🚨 MACRO SHOCK",
+         "India Pakistan tensions escalate — border skirmish reported at LoC",
+         "Indian Army confirms exchange of fire along Line of Control in Kashmir"),
+
+        ("🔥 MIDDLE EAST WAR",
+         "Iran launches missile strike on Israel — US carrier group moves to Persian Gulf",
+         "Strait of Hormuz under threat — Brent crude surges $8 in minutes. Nifty futures down 400pts"),
+
+        ("📉 NIFTY MOVE",
+         "Gift Nifty down 620 points ahead of market open",
+         "SGX/GIFT Nifty pointing to massive gap-down open. Previous close 24,800"),
+
+        ("🏦 RBI POLICY",
+         "RBI MPC announces surprise repo rate cut of 50bps — first in 4 years",
+         "Monetary Policy Committee votes 6-0 for emergency cut. Bank Nifty futures up 800pts"),
+
+        ("💰 BUDGET/FISCAL",
+         "LTCG tax removed on equity — Finance Minister announces in Parliament",
+         "Nirmala Sitharaman scraps 10% long-term capital gains tax on stocks"),
+
+        ("🌍 FII/DII FLOWS",
+         "FII buy ₹8,400 crore in single session — highest in 6 months",
+         "Foreign institutional investors turn aggressive buyers in index heavyweights"),
+
+        ("📈 EARNINGS",
+         "Reliance Industries Q3 results: net profit up 18% YoY at ₹21,930 crore",
+         "Revenue beats estimates. Jio and retail segments drive growth"),
+
+        ("🛢️ CRUDE/COMMODITIES",
+         "Brent crude surges to $110 on Iran-Israel escalation fears",
+         "Oil markets in panic. India imports 85% of crude — rupee under pressure"),
+
+        ("💵 RUPEE/FOREX",
+         "Rupee hits all-time low of 88.50 against US dollar",
+         "RBI likely to intervene. FII outflow accelerating. USDINR at record high"),
+
+        ("🌐 GLOBAL TRIGGER",
+         "Federal Reserve signals 3 rate cuts in 2026 — Asian markets rally",
+         "Powell speech dovish. Emerging markets including India to see FII inflows"),
+
+        ("🗳️ POLITICS/POLICY",
+         "Exit polls: BJP sweeps Maharashtra with 180+ seats",
+         "Market-positive result expected. PSU banks and infra stocks to rally at open"),
+    ]
+
+    for cat_name, title, summary in tests:
+        cat_config = CATEGORIES.get(cat_name, {"sound": False, "duration": "short", "impact": ""})
+        send_alert(title, summary, cat_name, cat_config, "TEST MODE")
+        time.sleep(2.5)
+
+    print("\n✅ All test alerts fired. Check your Windows notifications.")
+
+# ─────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import sys
+    if "--test" in sys.argv:
+        test_alerts()
+    elif "--tgtest" in sys.argv:
+        test_telegram()
+    else:
+        run()
